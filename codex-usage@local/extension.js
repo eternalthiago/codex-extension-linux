@@ -15,10 +15,41 @@ import * as MessageTray from 'resource:///org/gnome/shell/ui/messageTray.js';
 const SCRIPT = GLib.find_program_in_path('codex-usage') ??
     GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'codex-usage']);
 const POLL_SECONDS = 120;
-const THRESHOLDS = [80, 90];
-// Alerts already sent, per limit and period (resets_at): survives Shell restarts
+// Alert settings, chosen from the menu and kept across restarts
+const SETTINGS_FILE = GLib.build_filenamev([GLib.get_user_config_dir(), 'codex-usage.json']);
+const DEFAULTS = {alerts: true, thresholds: [80, 90]};
+const THRESHOLD_CHOICES = [50, 70, 80, 90, 95];
+// Alerts already sent, per limit and period (reset time): survives Shell restarts
 const ALERTS_FILE = GLib.build_filenamev([GLib.get_user_cache_dir(), 'codex-usage-alerts.json']);
 const LIMITS = {session: '5-hour session', weekly: 'Weekly limit'};
+
+function loadSettings() {
+    try {
+        const [, bytes] = GLib.file_get_contents(SETTINGS_FILE);
+        const saved = JSON.parse(new TextDecoder().decode(bytes));
+        return {
+            alerts: saved.alerts ?? DEFAULTS.alerts,
+            thresholds: Array.isArray(saved.thresholds) ? saved.thresholds : [...DEFAULTS.thresholds],
+        };
+    } catch {
+        return {...DEFAULTS, thresholds: [...DEFAULTS.thresholds]};
+    }
+}
+
+function saveSettings(settings) {
+    try {
+        GLib.file_set_contents(SETTINGS_FILE, JSON.stringify(settings));
+    } catch (e) {
+        logError(e);
+    }
+}
+
+// The reset time can carry sub-second noise that changes on every poll, so a
+// period is identified by its reset time rounded to the minute
+function periodKey(iso) {
+    const dt = iso ? GLib.DateTime.new_from_iso8601(iso, null) : null;
+    return dt ? String(Math.round(dt.to_unix() / 60)) : null;
+}
 
 function loadAlerts() {
     try {
@@ -98,6 +129,32 @@ class Indicator extends PanelMenu.Button {
         refresh.connect('activate', () => this.refresh());
         this.menu.addMenuItem(refresh);
 
+        this._settings = loadSettings();
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        const notify = new PopupMenu.PopupSwitchMenuItem('Usage alerts', this._settings.alerts);
+        notify.connect('toggled', (_item, state) => {
+            this._settings.alerts = state;
+            saveSettings(this._settings);
+            if (state)
+                this.refresh();
+        });
+        this.menu.addMenuItem(notify);
+        const levels = new PopupMenu.PopupSubMenuMenuItem('Alert at');
+        for (const t of THRESHOLD_CHOICES) {
+            const sw = new PopupMenu.PopupSwitchMenuItem(`${t}%`, this._settings.thresholds.includes(t));
+            sw.connect('toggled', (_item, state) => {
+                const chosen = new Set(this._settings.thresholds);
+                if (state)
+                    chosen.add(t);
+                else
+                    chosen.delete(t);
+                this._settings.thresholds = [...chosen].sort((a, b) => a - b);
+                saveSettings(this._settings);
+            });
+            levels.menu.addMenuItem(sw);
+        }
+        this.menu.addMenuItem(levels);
+
         this.menu.connect('open-state-changed', (_m, open) => {
             if (open)
                 this.refresh();
@@ -146,27 +203,44 @@ class Indicator extends PanelMenu.Button {
     }
 
     _checkAlerts(st) {
+        if (!this._settings.alerts)
+            return;
         const alerts = loadAlerts();
         let changed = false;
         for (const [key, name] of Object.entries(LIMITS)) {
             const pct = st[key];
-            const period = st[`${key}_resets_at`];
+            const iso = st[`${key}_resets_at`];
+            const period = periodKey(iso);
             if (pct === null || pct === undefined || !period)
                 continue;
-            // New period (the limit reset): forget earlier alerts
-            if (alerts[key]?.period !== period) {
-                alerts[key] = {period, sent: []};
+            // Alerts sent so far, per period. Older periods are kept for a while
+            // so a value that flips between two periods cannot repeat an alert.
+            // (The old format, one period per limit, is converted.)
+            if (alerts[key]?.period !== undefined) {
+                const old = alerts[key];
+                alerts[key] = {[periodKey(old.period) ?? '0']: old.sent ?? []};
                 changed = true;
             }
+            alerts[key] ??= {};
+            if (!alerts[key][period]) {
+                alerts[key][period] = [];
+                changed = true;
+            }
+            const sent = alerts[key][period];
             // Only the highest threshold crossed and not yet alerted
-            const hit = THRESHOLDS.filter(t => pct >= t && !alerts[key].sent.includes(t));
+            const hit = this._settings.thresholds.filter(t => pct >= t && !sent.includes(t));
             if (hit.length === 0)
                 continue;
             const top = Math.max(...hit);
-            alerts[key].sent.push(...hit);
+            sent.push(...hit);
+            const newest = Object.keys(alerts[key]).sort((a, b) => b - a).slice(0, 4);
+            for (const k of Object.keys(alerts[key])) {
+                if (!newest.includes(k))
+                    delete alerts[key][k];
+            }
             changed = true;
             this._notify(`${name}: ${pct}% used`,
-                `${resetText(period).replace(/^r/, 'R')}.`, top >= 90);
+                `${resetText(iso).replace(/^r/, 'R')}.`, top >= 90);
         }
         if (changed)
             saveAlerts(alerts);

@@ -2,8 +2,9 @@
 
 GNOME Shell extension that shows how much of your Codex plan you have used in the top bar: the 5-hour limit and the weekly limit (`5h 15% · 7d 7%`).
 
-- Each value turns orange from 80% and red from 90%, with a notification when each threshold is crossed (once per period).
+- Each value turns orange from 80% and red from 90%, with a notification when a chosen level is crossed (once per limit period).
 - The menu shows when each limit resets.
+- Alerts are optional and configurable from the menu: **Usage alerts** turns them on or off, and **Alert at** chooses the levels (50, 70, 80, 90 and 95%; 80 and 90 by default). The choice is saved in `~/.config/codex-usage.json`.
 - Refreshes every 2 minutes. If Codex has not been used for a while, the last known value is shown dimmed.
 
 ## How it works
